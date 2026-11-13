@@ -1,101 +1,102 @@
 {
-	"name": "inibase",
-	"version": "3.9.0",
-	"type": "module",
-	"author": {
-		"name": "Karim Amahtil",
-		"email": "karim.amahtil@gmail.com"
-	},
-	"repository": "inicontent/inibase",
-	"main": "./dist/index.js",
-	"exports": {
-		".": "./dist/index.js",
-		"./file": "./dist/file.js",
-		"./utils": "./dist/utils.js",
-		"./utils.server": "./dist/utils.server.js"
-	},
-	"bugs": {
-		"url": "https://github.com/inicontent/inibase/issues"
-	},
-	"description": "A file-based & memory-efficient, serverless relational database with crash-atomic ACID: single-table DML + multi-table transactions (per-table writer locks, write-ahead journal + crash recovery, fsync-backed durability, begin/commit/rollback)",
-	"engines": {
-		"node": ">=22"
-	},
-	"files": [
-		"/dist"
-	],
-	"funding": "https://github.com/sponsors/inicontent",
-	"homepage": "https://github.com/inicontent/inibase#readme",
-	"keywords": [
-		"nosql",
-		"rdms",
-		"database",
-		"db",
-		"mongoose",
-		"relational",
-		"local",
-		"file",
-		"storage",
-		"json",
-		"sqlite",
-		"sql",
-		"supabase",
-		"better-sqlite",
-		"mongodb",
-		"firebase",
-		"postgresql",
-		"pocketbase"
-	],
-	"license": "MIT",
-	"scripts": {
-		"prepublishOnly": "lefthook run pre-push -f",
-		"prepublish": "tsc",
-		"prebuild": "biome check --write src",
-		"build": "tsc",
-		"benchmark": "./benchmark/run.js",
-		"benchmark:durability": "tsx ./benchmark/durability.ts",
-		"benchmark:computed": "tsx ./benchmark/computed.ts",
-		"benchmark:updatelog": "tsx ./benchmark/updatelog.ts",
-		"test": "tsx ./tests/inibase.test.ts && tsx ./tests/inibase.advanced.test.ts && tsx ./tests/transaction.test.ts && tsx ./tests/durability.test.ts && tsx ./tests/expression.test.ts && tsx ./tests/utils.test.ts && tsx ./tests/sum.nested.test.ts && tsx ./tests/computed.child.test.ts && tsx ./tests/hardening.test.ts && tsx ./tests/string.roundtrip.test.ts && tsx ./tests/updatelog.test.ts && tsx ./tests/updatelog.engine.test.ts && tsx ./tests/compaction.test.ts && tsx ./tests/incremental.test.ts && tsx ./tests/seekable.test.ts && tsx ./tests/tombstones.test.ts && tsx ./tests/storage-hardening.test.ts && tsx ./tests/overlay-churn.test.ts && tsx ./tests/automatic.test.ts && tsx ./tests/rowpack.test.ts && tsx ./tests/publication.test.ts && tsx ./tests/rowstore.test.ts && tsx ./tests/column-replace.test.ts && tsx ./tests/automatic-deltas.test.ts",
-		"test:durability": "tsx ./tests/durability.test.ts && tsx ./tests/storage-process.test.ts",
-		"test:updatelog": "tsx ./tests/updatelog.test.ts && tsx ./tests/updatelog.engine.test.ts && tsx ./tests/compaction.test.ts",
-		"test:transaction": "tsx ./tests/transaction.test.ts",
-		"test:utils": "tsx ./tests/utils.test.ts",
-		"test:expression": "tsx ./tests/expression.test.ts",
-		"test:advanced": "tsx ./tests/inibase.advanced.test.ts"
-	},
-	"bin": {
-		"inibase": "./dist/cli.js"
-	},
-	"types": "./dist",
-	"typesVersions": {
-		"*": {
-			".": [
-				"./dist/index.d.ts"
-			],
-			"file": [
-				"./dist/file.d.ts"
-			],
-			"utils": [
-				"./dist/utils.d.ts"
-			],
-			"utils.server": [
-				"./dist/utils.server.d.ts"
-			]
-		}
-	},
-	"devDependencies": {
-		"@biomejs/biome": "2.3.10",
-		"@types/bun": "^1.2.10",
-		"@types/node": "^22.15.2",
-		"lefthook": "^1.11.11",
-		"tinybench": "^4.0.1",
-		"tsx": "^4.19.3",
-		"typescript": "^5.8.3"
-	},
-	"dependencies": {
-		"dotenv": "^16.5.0",
-		"inison": "^2.0.1",
-		"re2": "^1.26.1"
-	}
+  "name": "inibase",
+  "version": "3.9.1",
+  "type": "module",
+  "author": {
+    "name": "Karim Amahtil",
+    "email": "karim.amahtil@gmail.com"
+  },
+  "repository": "inicontent/inibase",
+  "main": "./dist/index.js",
+  "exports": {
+    ".": "./dist/index.js",
+    "./file": "./dist/file.js",
+    "./utils": "./dist/utils.js",
+    "./utils.server": "./dist/utils.server.js"
+  },
+  "bugs": {
+    "url": "https://github.com/inicontent/inibase/issues"
+  },
+  "description": "A file-based & memory-efficient, serverless relational database with crash-atomic ACID: single-table DML + multi-table transactions (per-table writer locks, write-ahead journal + crash recovery, fsync-backed durability, begin/commit/rollback)",
+  "engines": {
+    "node": ">=22"
+  },
+  "files": [
+    "/dist"
+  ],
+  "funding": "https://github.com/sponsors/inicontent",
+  "homepage": "https://github.com/inicontent/inibase#readme",
+  "keywords": [
+    "nosql",
+    "rdms",
+    "database",
+    "db",
+    "mongoose",
+    "relational",
+    "local",
+    "file",
+    "storage",
+    "json",
+    "sqlite",
+    "sql",
+    "supabase",
+    "better-sqlite",
+    "mongodb",
+    "firebase",
+    "postgresql",
+    "pocketbase"
+  ],
+  "license": "MIT",
+  "scripts": {
+    "prepublishOnly": "lefthook run pre-push -f",
+    "prepublish": "tsc",
+    "prebuild": "biome check --write src",
+    "build": "node init && tsc",
+    "benchmark": "./benchmark/run.js",
+    "benchmark:durability": "tsx ./benchmark/durability.ts",
+    "benchmark:computed": "tsx ./benchmark/computed.ts",
+    "benchmark:updatelog": "tsx ./benchmark/updatelog.ts",
+    "test": "tsx ./tests/inibase.test.ts && tsx ./tests/inibase.advanced.test.ts && tsx ./tests/transaction.test.ts && tsx ./tests/durability.test.ts && tsx ./tests/expression.test.ts && tsx ./tests/utils.test.ts && tsx ./tests/sum.nested.test.ts && tsx ./tests/computed.child.test.ts && tsx ./tests/hardening.test.ts && tsx ./tests/string.roundtrip.test.ts && tsx ./tests/updatelog.test.ts && tsx ./tests/updatelog.engine.test.ts && tsx ./tests/compaction.test.ts && tsx ./tests/incremental.test.ts && tsx ./tests/seekable.test.ts && tsx ./tests/tombstones.test.ts && tsx ./tests/storage-hardening.test.ts && tsx ./tests/overlay-churn.test.ts && tsx ./tests/automatic.test.ts && tsx ./tests/rowpack.test.ts && tsx ./tests/publication.test.ts && tsx ./tests/rowstore.test.ts && tsx ./tests/column-replace.test.ts && tsx ./tests/automatic-deltas.test.ts",
+    "test:durability": "tsx ./tests/durability.test.ts && tsx ./tests/storage-process.test.ts",
+    "test:updatelog": "tsx ./tests/updatelog.test.ts && tsx ./tests/updatelog.engine.test.ts && tsx ./tests/compaction.test.ts",
+    "test:transaction": "tsx ./tests/transaction.test.ts",
+    "test:utils": "tsx ./tests/utils.test.ts",
+    "test:expression": "tsx ./tests/expression.test.ts",
+    "test:advanced": "tsx ./tests/inibase.advanced.test.ts"
+  },
+  "bin": {
+    "inibase": "./dist/cli.js"
+  },
+  "types": "./dist",
+  "typesVersions": {
+    "*": {
+      ".": [
+        "./dist/index.d.ts"
+      ],
+      "file": [
+        "./dist/file.d.ts"
+      ],
+      "utils": [
+        "./dist/utils.d.ts"
+      ],
+      "utils.server": [
+        "./dist/utils.server.d.ts"
+      ]
+    }
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.3.10",
+    "@types/bun": "^1.2.10",
+    "@types/node": "^22.15.2",
+    "lefthook": "^1.11.11",
+    "tinybench": "^4.0.1",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.3"
+  },
+  "dependencies": {
+    "dotenv": "^16.5.0",
+    "inison": "^2.0.1",
+    "node-fetch": "^3.3.2",
+    "re2": "^1.26.1"
+  }
 }
