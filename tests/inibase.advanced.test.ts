@@ -1,9 +1,15 @@
 import { strict as assert } from "node:assert";
-import { existsSync, readdirSync, rmSync } from "node:fs";
+import {
+	appendFileSync,
+	existsSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+} from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import Inibase, { type Schema } from "../src/index.js";
+import Inibase, { type Field, type Schema } from "../src/index.js";
 import { encodeID } from "../src/utils.server.js";
 
 // Test database directory (kept separate from the main test suite database)
@@ -2194,5 +2200,206 @@ await test("Computed fields (v1 id-only expression language)", async (t) => {
 		assert.equal(rows[0].a, 5, "row data survives the failed migration");
 	});
 });
+
+await test(
+	"Nested arrays with a table child keep row identity and positions",
+	async (t) => {
+		initializeDatabase();
+
+		await inibase.createTable("assets", [
+			{ key: "name", type: "string" },
+			{ key: "url", type: "string" },
+		]);
+		const [firstAsset, secondAsset] = (await seed("assets", [
+			{ name: "one", url: "/one.jpg" },
+			{ name: "two", url: "/two.jpg" },
+		])) as Row[];
+
+		const schema: Schema = [
+			{ key: "title", type: "string" },
+			{ key: "category", type: "string" },
+			{
+				key: "options",
+				type: "array",
+				children: [
+					{ key: "name", type: "string" },
+					{
+						key: "values",
+						type: "array",
+						children: [
+							{ key: "label", type: "string" },
+							{ key: "image", type: "table", table: "assets" },
+						],
+					},
+				],
+			},
+		];
+		await inibase.createTable("product_options", schema);
+		await seed("product_options", [
+			{
+				title: "P1",
+				category: "a",
+				options: [
+					{
+						name: "color",
+						values: [
+							{ label: "red", image: firstAsset.id },
+							{ label: "blue", image: secondAsset.id },
+						],
+					},
+				],
+			},
+			{
+				title: "P2",
+				category: "b",
+				options: [
+					{ name: "size", values: [{ label: "S" }] },
+				],
+			},
+		]);
+
+		await t.test("no phantom rows or hoisted nested keys", async () => {
+			const rows = (await inibase.get<Row>("product_options", undefined, {
+				page: 1,
+				perPage: -1,
+			})) as Row[];
+			assert.equal(rows.length, 2);
+			assert.ok(rows.every((row) => row.id !== undefined));
+			assert.ok(
+				rows.every((row) => !Object.hasOwn(row, "values")),
+				"a nested field key must not leak onto the row",
+			);
+			assert.equal(
+				rows[0].options[0].values[0].image.id,
+				firstAsset.id,
+				"table children keep their element position",
+			);
+		});
+
+		await t.test("criteria keeps the real row count", async () => {
+			const rows = (await inibase.get<Row>(
+				"product_options",
+				{ category: "a" },
+				{ page: 1, perPage: -1 },
+			)) as Row[];
+			assert.equal(rows.length, 1);
+			assert.equal(rows[0].title, "P1");
+			assert.equal(rows[0].options[0].values.length, 2);
+		});
+	},
+);
+
+await test(
+	"updateTable pads a field added inside a nested array",
+	async (t) => {
+		initializeDatabase();
+
+		await inibase.createTable("assets", [{ key: "name", type: "string" }]);
+		const [asset] = (await seed("assets", [{ name: "one" }])) as Row[];
+
+		const schema: Schema = [
+			{ key: "title", type: "string" },
+			{
+				key: "options",
+				type: "array",
+				children: [
+					{ key: "name", type: "string" },
+					{
+						key: "values",
+						type: "array",
+						children: [{ key: "label", type: "string" }],
+					},
+				],
+			},
+		];
+		await inibase.createTable("nested_products", schema);
+		await seed("nested_products", [
+			{ title: "P1", options: [{ name: "color", values: [{ label: "red" }] }] },
+			{ title: "P2", options: [{ name: "color", values: [{ label: "blue" }] }] },
+			{ title: "P3", options: [{ name: "color", values: [{ label: "green" }] }] },
+		]);
+
+		const full = (await inibase.getTableSchema("nested_products")) as Schema;
+		const userSchema = full.filter(
+			({ key }) => !["id", "createdAt", "updatedAt"].includes(key),
+		);
+		const options = userSchema.find(({ key }) => key === "options") as Field;
+		const values = (options.children as Schema).find(
+			({ key }) => key === "values",
+		) as Field;
+		(values.children as Schema).push({
+			key: "image",
+			type: "table",
+			table: "assets",
+		});
+
+		await inibase.updateTable("nested_products", userSchema);
+
+		const imageFile = join(
+			dbPath,
+			"nested_products",
+			"options.values.image.txt",
+		);
+		assert.ok(existsSync(imageFile), "the nested column file must exist");
+		assert.equal(
+			readFileSync(imageFile, "utf8"),
+			"\n\n\n",
+			"the new nested column must be padded to the existing row count",
+		);
+
+		await t.test("posting after the migration stays line-aligned", async () => {
+			await inibase.post("nested_products", {
+				title: "P4",
+				options: [
+					{ name: "color", values: [{ label: "black", image: asset.id }] },
+				],
+			});
+			assert.equal(readFileSync(imageFile, "utf8"), "\n\n\n[[1]]\n");
+
+			const rows = (await inibase.get<Row>("nested_products", undefined, {
+				page: 1,
+				perPage: -1,
+			})) as Row[];
+			assert.equal(rows.length, 4);
+			assert.ok(rows.every((row) => row.id !== undefined));
+			assert.equal(rows[0].options[0].values[0].image, undefined);
+			assert.equal(rows[3].options[0].values[0].image.id, asset.id);
+		});
+
+		await t.test("putting a middle row stays line-aligned", async () => {
+			await inibase.put(
+				"nested_products",
+				{
+					options: [
+						{ name: "color", values: [{ label: "blue", image: asset.id }] },
+					],
+				},
+				{ title: "P2" },
+			);
+			const content = readFileSync(imageFile, "utf8").split("\n");
+			assert.equal(content[1], "[[1]]");
+			assert.equal(content[3], "[[1]]");
+
+			const rows = (await inibase.get<Row>(
+				"nested_products",
+				{ title: "P2" },
+				{ page: 1, perPage: -1 },
+			)) as Row[];
+			assert.equal(rows.length, 1);
+			assert.equal(rows[0].id !== undefined, true);
+			assert.equal(rows[0].options[0].values[0].image.id, asset.id);
+		});
+
+		await t.test("an over-long column file cannot add phantom rows", async () => {
+			appendFileSync(imageFile, "[[999]]\n");
+			const rows = (await inibase.get<Row>("nested_products", undefined, {
+				page: 1,
+				perPage: -1,
+			})) as Row[];
+			assert.equal(rows.length, 4);
+			assert.ok(rows.every((row) => row.id !== undefined));
+		});
+	},
+);
 
 await test("Cleanup Advanced Database", removeDatabase);
