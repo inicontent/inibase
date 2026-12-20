@@ -175,10 +175,19 @@ const ipPattern =
  * @param input - The value to be checked.
  * @returns boolean - True if the input matches the IP address format, false otherwise.
  *
- * Note: Uses a regular expression to validate IP addresses, ensuring they consist of four octets, each ranging from 0 to 255.
+ * Supports both IPv4 and IPv6, including compressed and IPv4-mapped IPv6.
  */
-export const isIP = (input: unknown): input is string =>
-	typeof input === "string" && ipPattern.test(input);
+export const isIP = (input: unknown): input is string => {
+	if (typeof input !== "string") return false;
+	if (ipPattern.test(input)) return true;
+	if (!input.includes(":") || !/^[0-9a-f:.]+$/i.test(input)) return false;
+	try {
+		new URL(`http://[${input}]/`);
+		return true;
+	} catch {
+		return false;
+	}
+};
 
 /**
  * Type guard function to check if the input is a boolean or a string representation of a boolean.
