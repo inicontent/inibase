@@ -112,6 +112,16 @@ await test("Utilities: isIP", async (t) => {
 		assert.ok(isIP("255.255.255.255"), "Broadcast address");
 	});
 
+	await t.test("should accept genuine IPv6 addresses", () => {
+		assert.ok(isIP("2a05:d012:2b5:2555:940d:98cf:211d:67ec"));
+		assert.ok(isIP("2001:db8::1"));
+		assert.ok(isIP("::1"));
+		assert.ok(isIP("::ffff:192.0.2.1"));
+		assert.equal(isIP("2001:db8:::1"), false);
+		assert.equal(isIP("2001:db8::z"), false);
+		assert.equal(isIP("::1]/path"), false);
+	});
+
 	await t.test("should return false for invalid IPv4 addresses", () => {
 		assert.equal(isIP("999.999.999.999"), false, "Out of range");
 		assert.equal(isIP("192.168.1"), false, "Incomplete");
