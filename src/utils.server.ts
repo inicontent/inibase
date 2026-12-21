@@ -10,18 +10,21 @@ import {
 import { promisify } from "node:util";
 import { gunzip as gunzipSync, gzip as gzipSync } from "node:zlib";
 import Inison from "inison";
-import { RE2 as RE2Impl } from "re2-wasm";
-
 type RE2Instance = { test: (str: string) => boolean };
 type RE2Ctor = new (pattern: string, flags?: string) => RE2Instance;
 
 // RE2 via WebAssembly: same linear-time, ReDoS-safe semantics as the
 // native addon, but no native module to segfault under Bun or break on
-// ABI changes. If the WASM module cannot load, fall back to RegExp
-// rather than failing validation entirely.
-const RE2: RE2Ctor = (() => {
+// ABI changes. Loaded dynamically: bundlers that trace JS dependencies
+// (e.g. Nitro) do not copy the .wasm binary the loader reads via fs at
+// import time, and that failure must degrade to RegExp instead of
+// killing the process at startup.
+const RE2: RE2Ctor = await (async (): Promise<RE2Ctor> => {
 	try {
-		const impl = RE2Impl as unknown as RE2Ctor;
+		const mod = (await import("re2-wasm")) as unknown as {
+			RE2?: RE2Ctor;
+		};
+		const impl = mod.RE2 as RE2Ctor;
 		new impl("a", "u");
 		return impl;
 	} catch {
