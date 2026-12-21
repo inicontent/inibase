@@ -184,7 +184,6 @@ const initializeLock = async (path: string, resources?: DatabaseResources) => {
 				startedAt: Date.now(),
 			}),
 		);
-		await maybeSync(handle);
 	};
 	try {
 		if (resources) await resources.transientFile(path, "wx", initialize);

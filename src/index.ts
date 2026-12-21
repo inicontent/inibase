@@ -4287,7 +4287,6 @@ export default class Inibase {
 						.map(async (op) => File.syncFile(op.tmp as string)),
 				),
 			);
-			await File.syncDir(join(tablePath, ".tmp"));
 
 			await journal.begin(ops, pagination);
 			await File.syncDir(join(tablePath, ".tmp"));
@@ -4302,7 +4301,6 @@ export default class Inibase {
 				if (op.tmp) await rename(op.tmp, op.live);
 			}
 			await File.syncDir(backupDir);
-			await File.syncDir(join(tablePath, ".tmp"));
 			await File.syncDir(tablePath);
 
 			commitAttempted = true;
@@ -4325,7 +4323,6 @@ export default class Inibase {
 				await unlink(journal.path).catch((error: any) => {
 					if (error?.code !== "ENOENT") throw error;
 				});
-				await File.syncDir(join(tablePath, ".tmp"));
 			}
 		}
 	}
@@ -4481,7 +4478,6 @@ export default class Inibase {
 			),
 		);
 		await File.syncDir(join(this.databasePath, tableName, ".tmp"));
-		await File.syncDir(backupDir);
 		await File.syncDir(join(this.databasePath, ".tmp", "backup"));
 		await txn.journal.op(ops, pagination);
 		entry.staged.push({ ops, pagination });
@@ -4582,11 +4578,9 @@ export default class Inibase {
 			// Persist every publication and backup name before the commit marker.
 			for (const tableName of txn.tables.keys()) {
 				await File.syncDir(join(this.databasePath, tableName));
-				await File.syncDir(join(this.databasePath, tableName, ".tmp"));
 			}
 			if (hasWrites)
 				await File.syncDir(join(this.databasePath, ".tmp", "backup", txn.id));
-			await File.syncDir(join(this.databasePath, ".tmp"));
 			commitAttempted = true;
 			await txn.journal.commit();
 
@@ -4596,17 +4590,9 @@ export default class Inibase {
 				recursive: true,
 				force: true,
 			}).catch(() => {});
-			if (hasWrites)
-				await File.syncDir(join(this.databasePath, ".tmp", "backup"));
 			await unlink(txn.journal.path).catch((error: any) => {
 				if (error?.code !== "ENOENT") throw error;
 			});
-			await File.syncDir(join(this.databasePath, ".tmp"));
-			await File.syncDir(this.databasePath);
-			for (const tableName of txn.tables.keys()) {
-				await File.syncDir(join(this.databasePath, tableName));
-				await File.syncDir(join(this.databasePath, tableName, ".tmp"));
-			}
 
 			// A staged table's row count and derived caches were deliberately
 			// left untouched while the transaction was open (nothing is
