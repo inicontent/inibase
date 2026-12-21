@@ -28,7 +28,10 @@ export const observeEqualityScan = (
 	);
 	resources.set(key, evidence, 512 + key.length * 2);
 	// Amortize construction over observed work, rather than indexing every field.
-	if (evidence.probes < 16 || evidence.milliseconds < 64) return;
+	// Fast scans may never accumulate 64 ms, so a hot column also qualifies on
+	// probe count alone.
+	if (evidence.probes < 16 || (evidence.milliseconds < 64 && evidence.probes < 128))
+		return;
 	if (resources.tryMaintenance(build)) {
 		evidence.probes = 0;
 		evidence.milliseconds = 0;

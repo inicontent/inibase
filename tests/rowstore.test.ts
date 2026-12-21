@@ -452,7 +452,7 @@ test("actual synchronization errors release locks and never return success", asy
 			prototype = Object.getPrototypeOf(probe),
 			original = prototype.sync;
 		await probe.close();
-		for (const failAt of [1, 2, 3, 4]) {
+		for (const failAt of [1, 2, 3]) {
 			await env.store.commit(batch([{ id: 1, value: Buffer.from("old") }]));
 			let calls = 0;
 			prototype.sync = async function () {
@@ -470,7 +470,7 @@ test("actual synchronization errors release locks and never return success", asy
 			}
 			assert.equal(
 				(await collect(await env.store.snapshot(), 1)).toString(),
-				failAt === 4 ? "new" : "old",
+				failAt === 3 ? "new" : "old",
 			);
 			assert.equal(
 				(await readdir(join(env.directory, ".tmp"))).includes(".locked"),

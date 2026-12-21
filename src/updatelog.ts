@@ -306,6 +306,16 @@ export const buildFrames = (
  */
 export class UpdateLog {
 	readonly path: string;
+	private groupHandle: FileHandle | null = null;
+	private groupWaiters: {
+		resolve: () => void;
+		reject: (error: unknown) => void;
+	}[] = [];
+	private groupFlush: Promise<void> | null = null;
+	private groupChain: Promise<void> = Promise.resolve();
+	private groupScheduled = false;
+	private groupTimer: ReturnType<typeof setTimeout> | null = null;
+	private groupBytes = 0;
 
 	constructor(tablePath: string) {
 		this.path = join(tablePath, UPDATES_LOG_NAME);
@@ -328,6 +338,85 @@ export class UpdateLog {
 		} finally {
 			await handle.close().catch(() => {});
 		}
+	}
+
+	/**
+	 * Append one frame and resolve once the pending group has been synced.
+	 * The write itself completes before this method returns to the caller
+	 * (callers hold the writer lock, so frame order matches lock order); the
+	 * returned promise settles when the group flush syncs. Callers apply the
+	 * frame locally under the lock, release the lock, then await the returned
+	 * promise before acknowledging. On sync failure every waiter rejects and
+	 * the caller must discard its overlay state.
+	 */
+	appendGrouped(frame: UpdateFrame): Promise<{ synced: Promise<void> }> {
+		const bytes = encodeFrame(frame);
+		const write = this.groupChain.then(async () => {
+			if (!this.groupHandle) this.groupHandle = await open(this.path, "a");
+			await this.groupHandle.writeFile(bytes);
+			this.groupBytes += bytes.length;
+		});
+		this.groupChain = write.catch(() => {});
+		return write.then(() => {
+			const pending = new Promise<void>((resolve, reject) => {
+				this.groupWaiters.push({ resolve, reject });
+			});
+			if (this.groupBytes >= 256 * 1024 || this.groupWaiters.length >= 64) {
+				void this.flushPending();
+			} else if (!this.groupScheduled) {
+				this.groupScheduled = true;
+				if (DURABLE) {
+					this.groupTimer = setTimeout(() => void this.flushPending(), 1);
+				} else {
+					queueMicrotask(() => void this.flushPending());
+				}
+			}
+			return { synced: pending };
+			});
+	}
+
+	/**
+	 * Sync and close the pending group handle, settling every waiter.
+	 * Concurrent and repeat calls join any in-flight flush and then flush
+	 * whatever arrived meanwhile. Safe when nothing is pending.
+	 */
+	flushPending(): Promise<void> {
+		if (this.groupFlush) {
+			const joined = this.groupFlush.then(() => this.flushPending());
+			joined.catch(() => {});
+			return joined;
+		}
+		this.groupFlush = (async () => {
+			try {
+				await this.groupChain;
+				if (!this.groupHandle) return;
+				if (this.groupTimer) {
+					clearTimeout(this.groupTimer);
+					this.groupTimer = null;
+				}
+				this.groupScheduled = false;
+				const handle = this.groupHandle;
+				const waiters = this.groupWaiters;
+				this.groupHandle = null;
+				this.groupWaiters = [];
+				this.groupBytes = 0;
+				try {
+					await maybeSync(handle);
+					for (const w of waiters) w.resolve();
+				} catch (error) {
+					for (const w of waiters) w.reject(error);
+					throw error;
+				} finally {
+					await handle.close().catch(() => {});
+				}
+			} finally {
+				this.groupFlush = null;
+			}
+		})();
+		// Timer/threshold-triggered flushes may have no awaiter yet; mark the
+		// rejection handled here while explicit callers still observe it.
+		this.groupFlush.catch(() => {});
+		return this.groupFlush;
 	}
 
 	/** Append a whole batch, splitting into bounded frames. Returns the last gen. */
