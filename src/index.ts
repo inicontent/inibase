@@ -4,7 +4,6 @@ import { randomBytes, randomUUID, scryptSync } from "node:crypto";
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import {
 	copyFile,
-	glob,
 	mkdir,
 	readdir,
 	readFile,
@@ -14,7 +13,7 @@ import {
 	unlink,
 	writeFile,
 } from "node:fs/promises";
-import { basename, join, parse, resolve } from "node:path";
+import { basename, join, parse } from "node:path";
 import { inspect } from "node:util";
 import Inison from "inison";
 import { observeEqualityScan } from "./automatic.js";
@@ -266,14 +265,6 @@ export const ERROR_CODES = [
 export type ErrorCode = (typeof ERROR_CODES)[number];
 export type ErrorLang = "en" | "ar" | "fr" | "es";
 
-// hide ExperimentalWarning glob()
-// Guard against non-Node environments (e.g. accidental import in a browser bundle)
-if (
-	typeof process !== "undefined" &&
-	typeof process.removeAllListeners === "function"
-) {
-	process.removeAllListeners("warning");
-}
 
 export const globalConfig: {
 	[database: string]: {
@@ -900,7 +891,9 @@ export default class Inibase {
 			);
 
 			let schemaIdFilePath: string = "";
-			for await (const fileName of glob("*.schema", { cwd: tablePath }))
+			const schemaFileNames = (await readdir(tablePath).catch(() => [])).filter(
+				(name) => name.endsWith(".schema"));
+			for (const fileName of schemaFileNames)
 				schemaIdFilePath = join(tablePath, fileName);
 
 			const lastSchemaID = {
@@ -918,9 +911,9 @@ export default class Inibase {
 			// Row count is needed for the computed backfill below, so read the
 			// pagination before the schema is rewritten.
 			let totalLines = 0;
-			for await (const paginationFileName of glob("*.pagination", {
-				cwd: tablePath,
-			}))
+			const paginationFileNames = (await readdir(tablePath).catch(() => [])).filter(
+				(name) => name.endsWith(".pagination"));
+			for (const paginationFileName of paginationFileNames)
 				totalLines = parse(paginationFileName).name.split("-").map(Number)[1];
 
 			// if schema file exists, update columns files names based on field id
@@ -1151,17 +1144,17 @@ export default class Inibase {
 			}
 			if (config.name) {
 				await rename(tablePath, join(this.databasePath, config.name));
-				// replace table name in other linked tables (relationship).
-				// glob() returns paths relative to `cwd`, so resolve them
-				// against the database path before touching the files.
-				for await (const schemaPath of glob(
-					`**/schema.${this.schemaFileExtension}`,
-					{
-						cwd: this.databasePath,
-					},
-				))
+				// Replace the table name in other linked tables (relationship):
+				// scan one directory level for schema files under the database path.
+				for (const dirName of await readdir(this.databasePath).catch(() => [])) {
+					const schemaPath = join(
+						this.databasePath,
+						dirName,
+						`schema.${this.schemaFileExtension}`,
+					);
+					if (!(await File.isExists(schemaPath))) continue;
 					await this.replaceStringInFile(
-						resolve(this.databasePath, schemaPath),
+						schemaPath,
 						// TODO: escape caracters in table name
 						this.schemaFileExtension === "json"
 							? `"table": "${tableName}"`
@@ -1170,6 +1163,7 @@ export default class Inibase {
 							? `"table": "${config.name}"`
 							: `table:${config.name}`,
 					);
+				}
 			}
 		}
 
@@ -4430,7 +4424,9 @@ export default class Inibase {
 			};
 		}
 		let paginationFilePath = "";
-		for await (const fileName of glob("*.pagination", { cwd: tablePath }))
+		const paginationNames = (await readdir(tablePath).catch(() => [])).filter(
+			(name) => name.endsWith(".pagination"));
+		for (const fileName of paginationNames)
 			paginationFilePath = join(tablePath, fileName);
 		const [lastId, total] = parse(paginationFilePath)
 			.name.split("-")
