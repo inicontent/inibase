@@ -557,6 +557,65 @@ export async function* lines(
 	}
 }
 
+const MAX_BUFFERED_COLUMN_BYTES = 64 * 1024 * 1024;
+const MAX_BUFFERED_COLUMN_FILE_BYTES = 16 * 1024 * 1024;
+
+/** Whole-column buffer when the file is small enough to slice in memory. */
+async function readColumnBuffer(filePath: string): Promise<Buffer | null> {
+	const info = await stat(filePath).catch(() => null);
+	if (!info || info.size > MAX_BUFFERED_COLUMN_FILE_BYTES) return null;
+	if (!filePath.endsWith(".gz")) {
+		const buf = await readFile(filePath);
+		return buf.length <= MAX_BUFFERED_COLUMN_BYTES ? buf : null;
+	}
+	const chunks: Buffer[] = [];
+	let total = 0;
+	for await (const chunk of createReadStream(filePath).pipe(createGunzip())) {
+		const buf = chunk as Buffer;
+		total += buf.length;
+		if (total > MAX_BUFFERED_COLUMN_BYTES) return null;
+		chunks.push(buf);
+	}
+	return Buffer.concat(chunks, total);
+}
+
+/** Line slices without per-line string allocation (CR stripped like readline). */
+function* slicedBufferLines(buf: Buffer): Generator<Buffer> {
+	let start = 0;
+	while (start < buf.length) {
+		const nl = buf.indexOf(10, start);
+		if (nl === -1) {
+			yield buf.subarray(start, buf[buf.length - 1] === 13 ? buf.length - 1 : buf.length);
+			break;
+		}
+		yield buf.subarray(start, nl > start && buf[nl - 1] === 13 ? nl - 1 : nl);
+		start = nl + 1;
+	}
+}
+
+/** Fast integer parse for canonical numeric cells; falls back for decimals/exponents. */
+function parseBufferNumber(buf: Buffer): number {
+	let i = 0;
+	let sign = 1;
+	if (buf[0] === 45) {
+		sign = -1;
+		i = 1;
+	} else if (buf[0] === 43) i = 1;
+	if (i >= buf.length) return NaN;
+	let value = 0;
+	let digits = 0;
+	for (; i < buf.length; i++) {
+		const c = buf[i];
+		if (c < 48 || c > 57) {
+			if (c === 46 || c === 101 || c === 69) return Number(buf.toString());
+			return NaN;
+		}
+		value = value * 10 + (c - 48);
+		if (++digits > 15) return Number(buf.toString());
+	}
+	return digits ? sign * value : NaN;
+}
+
 export const DELETED_ROW = Symbol("inibase.deleted-row");
 type RawOverride = string | number | boolean | null | typeof DELETED_ROW;
 export type ColumnOverrides =
@@ -1586,9 +1645,21 @@ async function searchEqualsNative(
 	const patternSet = new Set(patterns);
 	let matched: [number, string][] = [];
 	try {
-		for await (const [lineNumber, raw] of lines(filePath)) {
-			if (raw.startsWith("[") || raw.startsWith("{")) return null;
-			if (patternSet.has(raw)) matched.push([lineNumber, raw]);
+		const buffered = await readColumnBuffer(filePath);
+		if (buffered) {
+			const patternBufs = patterns.map((pat) => Buffer.from(pat));
+			let lineNumber = 0;
+			for (const slice of slicedBufferLines(buffered)) {
+				lineNumber++;
+				if (slice[0] === 91 || slice[0] === 123) return null;
+				if (patternBufs.some((pb) => slice.equals(pb)))
+					matched.push([lineNumber, slice.toString()]);
+			}
+		} else {
+			for await (const [lineNumber, raw] of lines(filePath)) {
+				if (raw.startsWith("[") || raw.startsWith("{")) return null;
+				if (patternSet.has(raw)) matched.push([lineNumber, raw]);
+			}
 		}
 	} catch {
 		return null; // stream failure -> readline fallback
@@ -1677,6 +1748,7 @@ export const search = async (
 	 * grep fast path is bypassed whenever overrides are supplied.
 	 */
 	overrides?: ColumnOverrides,
+	linesOnly = false,
 ): Promise<
 	[
 		Record<
@@ -1817,58 +1889,137 @@ export const search = async (
 		(!Array.isArray(operator) &&
 			compare(operator, value, comparedAtValue, config.type));
 
-	try {
-		// Open the file for reading.
-		fileHandle = await open(filePath, "r");
-		// Create a Readline interface to read the file line by line.
-		const { rl, destroy } = openReadline(filePath, fileHandle);
-		destroyStreams = destroy;
-
-		// Iterate through each line in the file.
-		for await (const line of rl) {
-			// Increment the line count for each line.
-			linesCount++;
-
-			// Search only in provided linesNumbers
-			if (!allowedLine(linesCount)) continue;
-
-			// Decode the line for comparison. A per-line overlay override (raw
-			// cell) wins over the file content so searches see un-compacted puts.
-			const raw = await overridden(overrides, linesCount, line);
-			if (raw === DELETED_ROW) continue;
-			const decodedLine = decode(raw as string | number | null, config);
-
-			// Check if the line meets the specified conditions based on comparison and logical operators.
-			const doesMeetCondition =
-				(Array.isArray(decodedLine) &&
-					operator !== "=" &&
-					decodedLine.flat().some(meetsConditions)) ||
-				meetsConditions(decodedLine);
-
-			// If the line meets the conditions, process it.
-			if (doesMeetCondition) {
-				// Increment the found items counter.
-				linesNumbers.add(linesCount);
-
-				// Check if the line should be skipped based on the offset.
-				if (offset && linesNumbers.size < offset) continue;
-
-				// Check if the limit has been reached.
-				if (limit && linesNumbers.size > limit + (offset ? offset - 1 : 0)) {
-					if (readWholeFile) continue;
-					break;
-				}
-
-				// Store the decoded line in the result object.
-				matchingLines[linesCount] = decodedLine;
-
-				// Every requested match is now in hand: stop instead of
-				// scanning the rest of the column (id -> line resolution).
-				if (earlyStop && limit && linesNumbers.size >= limit) break;
+	// Raw-byte predicate pushdown for this scan: when the compared value has
+	// verified canonical raw forms (the same eligibility as the equality fast
+	// path), matching the still-encoded line is equivalent to matching the
+	// decoded value for !=/membership and for numeric ranges — and avoids
+	// decoding every scanned line. Container-encoded ("["/"{") and empty
+	// lines always take the decode path below.
+	let rawPatterns: Set<string> | null = null;
+	let rawNumericCompared: number | null = null;
+	const rawField =
+		field && typeof field.type === "string" && EQUALS_FAST_TYPES.has(field.type)
+			? field
+			: null;
+	if (
+		!overrides?.size &&
+		!logicalOperator &&
+		!Array.isArray(operator) &&
+		rawField &&
+		(operator === "!=" || operator === "[]" || operator === "![]")
+	) {
+		const patterns = buildEqualsPatterns(comparedAtValue, rawField);
+		if (patterns) rawPatterns = new Set(patterns);
+	} else if (
+		!overrides?.size &&
+		!logicalOperator &&
+		!Array.isArray(operator) &&
+		rawField?.type === "number" &&
+		(operator === ">" ||
+		operator === ">=" ||
+		operator === "<" ||
+		operator === "<=")
+	) {
+		const cv = isNumber(comparedAtValue) ? Number(comparedAtValue) : NaN;
+		if (!Number.isNaN(cv)) rawNumericCompared = cv;
+	}
+		const rawPatternBufs = rawPatterns
+			? [...rawPatterns].map((pat) => Buffer.from(pat))
+			: null;
+	
+	const visitLine = async (raw: unknown): Promise<boolean> => {
+		if (raw === DELETED_ROW) return false;
+		const rawBuf = Buffer.isBuffer(raw) ? raw : null;
+		let decodedLine: ReturnType<typeof decode> | undefined;
+		let decodedComputed = false;
+		let doesMeetCondition: boolean | undefined;
+		if (
+			(rawBuf || typeof raw === "string") &&
+			(rawBuf ? rawBuf.length > 0 : raw !== "") &&
+			(rawBuf
+				? rawBuf[0] !== 91 && rawBuf[0] !== 123
+				: !(raw as string).startsWith("[") && !(raw as string).startsWith("{"))
+		) {
+			if (rawPatterns && rawPatternBufs) {
+				doesMeetCondition = rawBuf
+					? operator === "[]"
+						? rawPatternBufs.some((pb) => rawBuf.equals(pb))
+						: !rawPatternBufs.some((pb) => rawBuf.equals(pb))
+					: operator === "[]"
+						? rawPatterns.has(raw as string)
+						: !rawPatterns.has(raw as string);
+			} else if (rawNumericCompared !== null) {
+				const n = rawBuf
+					? parseBufferNumber(rawBuf)
+					: isNumber(raw as string)
+						? Number(raw as string)
+						: NaN;
+				doesMeetCondition =
+					operator === ">"
+						? n > rawNumericCompared
+						: operator === ">="
+							? n >= rawNumericCompared
+							: operator === "<"
+								? n < rawNumericCompared
+								: n <= rawNumericCompared;
 			}
 		}
-
-		// Convert the Map to an object using Object.fromEntries and return the result.
+		if (doesMeetCondition === undefined) {
+			decodedLine = decode(
+				(rawBuf ? rawBuf.toString() : raw) as string | number | null,
+				config,
+			);
+			decodedComputed = true;
+			doesMeetCondition =
+				(Array.isArray(decodedLine) &&
+				operator !== "=" &&
+				decodedLine.flat().some(meetsConditions)) ||
+				meetsConditions(decodedLine);
+		}
+		if (doesMeetCondition) {
+			linesNumbers.add(linesCount);
+			if (offset && linesNumbers.size < offset) return false;
+			if (limit && linesNumbers.size > limit + (offset ? offset - 1 : 0)) {
+				if (readWholeFile) return false;
+				return true;
+			}
+			if (!linesOnly)
+				matchingLines[linesCount] = decodedComputed
+					? decodedLine
+					: decode(
+						(rawBuf ? rawBuf.toString() : raw) as string | number | null,
+						config,
+					);
+			if (earlyStop && limit && linesNumbers.size >= limit) return true;
+		}
+		return false;
+	};
+	
+	try {
+		const buffered =
+			!overrides || (overrides instanceof Map && overrides.size === 0)
+				? await readColumnBuffer(filePath)
+				: null;
+		if (buffered) {
+			for (const slice of slicedBufferLines(buffered)) {
+				linesCount++;
+				if (!allowedLine(linesCount)) continue;
+				if (await visitLine(slice)) break;
+			}
+		} else {
+			// Open the file for reading.
+			fileHandle = await open(filePath, "r");
+			// Create a Readline interface to read the file line by line.
+			const { rl, destroy } = openReadline(filePath, fileHandle);
+			destroyStreams = destroy;
+			// Iterate through each line in the file.
+			for await (const line of rl) {
+				linesCount++;
+				if (!allowedLine(linesCount)) continue;
+				const raw = await overridden(overrides, linesCount, line);
+				if (await visitLine(raw)) break;
+			}
+		}
 		return linesNumbers.size
 			? [matchingLines, linesNumbers.size, linesNumbers]
 			: [null, 0, null];
@@ -1926,12 +2077,18 @@ async function reduceNumbers(
 			// aggregates reflect un-compacted puts.
 			const raw = await overridden(overrides, line, txt);
 			if (raw === DELETED_ROW) continue;
-			const num = Number(
-				decode(raw as string | number | null, {
-					key: "BLABLA",
-					type: "number",
-				}),
-			);
+			const num =
+				typeof raw === "string" &&
+				!(raw as string).startsWith("[") &&
+				!raw.startsWith("{") &&
+				isNumber(raw)
+					? Number(raw)
+					: Number(
+						decode(raw as string | number | null, {
+							key: "BLABLA",
+							type: "number",
+						}),
+					);
 			if (Number.isNaN(num)) continue;
 
 			processed++;

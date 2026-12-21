@@ -1866,6 +1866,12 @@ export default class Inibase {
 							undefined,
 							undefined,
 							{ key: "id", type: "number" },
+							undefined,
+							undefined,
+							undefined,
+							undefined,
+							undefined,
+							true,
 						);
 						if (lines) result.push(...lines);
 					}
@@ -1924,6 +1930,7 @@ export default class Inibase {
 		const tablePath = join(this.databasePath, tableName);
 		const overlay = await this.getOverlay(tableName, true);
 		if (!overlay || overlay.size === 0) return null; // already compact
+		await overlay.log.flushPending();
 		// Cached, previously checked prefixes are immutable between generations.
 		// Scrub all authoritative frames before retiring a generation, so older
 		// prefix corruption cannot be silently erased by compaction.
@@ -2387,6 +2394,7 @@ export default class Inibase {
 					false,
 					undefined,
 					await this.overlayColumnOverrides(tableName, field.key),
+					true,
 				);
 				if (totalLines > 0) {
 					if (
@@ -4264,7 +4272,6 @@ export default class Inibase {
 		// the leftovers of an earlier crashed one.
 		const backupDir = join(tablePath, ".tmp", "backup", txn);
 		await mkdir(backupDir, { recursive: true });
-		await File.syncDir(join(tablePath, ".tmp", "backup"));
 		for (const [tmp, live] of renameList) {
 			if (!live) continue;
 			ops.push({
@@ -4281,11 +4288,12 @@ export default class Inibase {
 		try {
 			// Make every replacement durable before it can be published.
 			await settleWrites(
-				await Promise.allSettled(
-					ops
+				await Promise.allSettled([
+					...ops
 						.filter((op) => op.tmp)
 						.map(async (op) => File.syncFile(op.tmp as string)),
-				),
+					File.syncDir(join(tablePath, ".tmp", "backup")),
+				]),
 			);
 
 			await journal.begin(ops, pagination);
@@ -4300,8 +4308,12 @@ export default class Inibase {
 				if (op.existed) await rename(op.live, op.backup);
 				if (op.tmp) await rename(op.tmp, op.live);
 			}
-			await File.syncDir(backupDir);
-			await File.syncDir(tablePath);
+			await settleWrites(
+				await Promise.allSettled([
+					File.syncDir(backupDir),
+					File.syncDir(tablePath),
+				]),
+			);
 
 			commitAttempted = true;
 			await journal.commit();
@@ -4477,8 +4489,12 @@ export default class Inibase {
 					.map(async (op) => File.syncFile(op.tmp as string)),
 			),
 		);
-		await File.syncDir(join(this.databasePath, tableName, ".tmp"));
-		await File.syncDir(join(this.databasePath, ".tmp", "backup"));
+		await settleWrites(
+			await Promise.allSettled([
+				File.syncDir(join(this.databasePath, tableName, ".tmp")),
+				File.syncDir(join(this.databasePath, ".tmp", "backup")),
+			]),
+		);
 		await txn.journal.op(ops, pagination);
 		entry.staged.push({ ops, pagination });
 		if (pagination) entry.paginationFrom = pagination.to;
@@ -4575,12 +4591,16 @@ export default class Inibase {
 				}
 			}
 
-			// Persist every publication and backup name before the commit marker.
-			for (const tableName of txn.tables.keys()) {
-				await File.syncDir(join(this.databasePath, tableName));
-			}
-			if (hasWrites)
-				await File.syncDir(join(this.databasePath, ".tmp", "backup", txn.id));
+			await settleWrites(
+				await Promise.allSettled([
+					...[...txn.tables.keys()].map((tableName) =>
+						File.syncDir(join(this.databasePath, tableName)),
+					),
+					...(hasWrites
+						? [File.syncDir(join(this.databasePath, ".tmp", "backup", txn.id))]
+						: []),
+				]),
+			);
 			commitAttempted = true;
 			await txn.journal.commit();
 
@@ -6089,6 +6109,7 @@ export default class Inibase {
 		let overlay: TableOverlay | null = null;
 		let resolvedLines: number[] = [];
 		let inlineLock = false;
+		let groupedSync: Promise<void> | undefined;
 		try {
 			await File.lock(join(tablePath, ".tmp"));
 			inlineLock = true;
@@ -6240,7 +6261,7 @@ export default class Inibase {
 					DEFAULT_MAX_FRAME_BYTES,
 					overlay.log.path,
 				);
-				if (frames.length === 1) await overlay.log.append(frames[0]);
+				if (frames.length === 1) groupedSync = (await overlay.log.appendGrouped(frames[0])).synced;
 				else {
 					// Several self-committing frames must not expose a partially
 					// applied public put after a process crash between frames.
@@ -6253,6 +6274,18 @@ export default class Inibase {
 			if (inlineLock) await File.unlock(join(tablePath, ".tmp"));
 		}
 
+		if (groupedSync) {
+			try {
+				await groupedSync;
+			} catch (error) {
+				const stale = this.overlays.get(this.overlayKey(tableName));
+				if (stale) {
+					this.overlays.delete(this.overlayKey(tableName));
+					await stale.dispose().catch(() => {});
+				}
+				throw error;
+			}
+		}
 		if (returnUpdatedData) {
 			if (isWhereLess)
 				return await this.get<TData>(tableName, undefined, options);
@@ -6742,6 +6775,7 @@ export default class Inibase {
 	): Promise<boolean> {
 		const tablePath = join(this.databasePath, tableName);
 		const ids: number[] = [];
+		let groupedSync: Promise<void> | undefined;
 		await File.lock(join(tablePath, ".tmp"));
 		try {
 			let overlay = await this.getOverlay(tableName, true);
@@ -6790,7 +6824,7 @@ export default class Inibase {
 			}
 			if (!records.length) return false;
 			const frames = buildFrames(records, overlay.committedGen + 1);
-			if (frames.length === 1) await overlay.log.append(frames[0]);
+			if (frames.length === 1) groupedSync = (await overlay.log.appendGrouped(frames[0])).synced;
 			else
 				await this.commitFiles(
 					tablePath,
@@ -6806,6 +6840,18 @@ export default class Inibase {
 			);
 		} finally {
 			await File.unlock(join(tablePath, ".tmp"));
+		}
+		if (groupedSync) {
+			try {
+				await groupedSync;
+			} catch (error) {
+				const stale = this.overlays.get(this.overlayKey(tableName));
+				if (stale) {
+					this.overlays.delete(this.overlayKey(tableName));
+					await stale.dispose().catch(() => {});
+				}
+				throw error;
+			}
 		}
 		await this.cascadeDelete(tableName, ids, guard);
 		return true;
@@ -7152,6 +7198,9 @@ export default class Inibase {
 							undefined,
 							undefined,
 							false,
+							undefined,
+							undefined,
+							true,
 						);
 						if (found) for (const l of found) matching.add(l);
 					} catch (error) {

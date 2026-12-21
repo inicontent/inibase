@@ -215,6 +215,7 @@ export class TableOverlay {
 
 	async dispose(): Promise<void> {
 		await this.refreshing.catch(() => {});
+		await this.log.flushPending().catch(() => {});
 		await this.byId.clear();
 	}
 }
