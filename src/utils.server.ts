@@ -10,7 +10,24 @@ import {
 import { promisify } from "node:util";
 import { gunzip as gunzipSync, gzip as gzipSync } from "node:zlib";
 import Inison from "inison";
-import RE2 from "re2";
+import { RE2 as RE2Impl } from "re2-wasm";
+
+type RE2Instance = { test: (str: string) => boolean };
+type RE2Ctor = new (pattern: string, flags?: string) => RE2Instance;
+
+// RE2 via WebAssembly: same linear-time, ReDoS-safe semantics as the
+// native addon, but no native module to segfault under Bun or break on
+// ABI changes. If the WASM module cannot load, fall back to RegExp
+// rather than failing validation entirely.
+const RE2: RE2Ctor = (() => {
+	try {
+		const impl = RE2Impl as unknown as RE2Ctor;
+		new impl("a", "u");
+		return impl;
+	} catch {
+		return RegExp as unknown as RE2Ctor;
+	}
+})();
 import type { ComparisonOperator, FieldType } from "./index.js";
 import { globalConfig } from "./index.js";
 import { detectFieldType, isNumber, isPassword } from "./utils.js";
@@ -419,15 +436,15 @@ const regexCache = new Map();
  * @param {string} pattern - The regex pattern to compile or retrieve from the cache.
  * @returns {RE2} - The compiled regex instance or a fallback object on error.
  */
-export const getCachedRegex = (pattern: string): RE2 => {
+export const getCachedRegex = (pattern: string): RE2Instance => {
 	if (regexCache.has(pattern)) {
 		return regexCache.get(pattern);
 	}
 	try {
-		const compiledRegex = new RE2(pattern);
+		const compiledRegex = new RE2(pattern, "u");
 		regexCache.set(pattern, compiledRegex);
 		return compiledRegex;
 	} catch {
-		return { test: (_str: string) => false } as unknown as RE2;
+		return { test: (_str: string) => false } as unknown as RE2Instance;
 	}
 };
