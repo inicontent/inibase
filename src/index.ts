@@ -1359,6 +1359,7 @@ export default class Inibase {
 			for (const key of config.indexes) {
 				this.validateColumns([key]);
 				if (
+					key !== "id" &&
 					!table?.schema?.some(
 						(field) => field.key === key && this.isSimpleField(field.type),
 					)
@@ -1399,7 +1400,7 @@ export default class Inibase {
 				if (await File.isExists(databaseJournal)) return;
 				const table = await this.loadTable(tableName);
 				const field = table?.schema?.find((field) => field.key === key);
-				if (!field || field.computed || !this.isSimpleField(field.type)) return;
+				if (key !== "id" && (!field || field.computed || !this.isSimpleField(field.type))) return;
 				const previous = await this.readSeekConfig(tablePath);
 				if (
 					previous?.indexes.includes(key) ||
@@ -1597,7 +1598,7 @@ export default class Inibase {
 					table?.schema?.every(
 						(field) =>
 							typeof field.computed === "undefined" &&
-							this.isSimpleField(field.type),
+							(this.isSimpleField(field.type) || field.type === "table"),
 					),
 				);
 			let format = await this.currentFormat(tableName);
@@ -4321,12 +4322,10 @@ export default class Inibase {
 					ops.map((op) => unlink(op.backup).catch(() => {})),
 				);
 				await rm(backupDir, { recursive: true, force: true });
-				await File.syncDir(join(tablePath, ".tmp", "backup"));
 				await unlink(journal.path).catch((error: any) => {
 					if (error?.code !== "ENOENT") throw error;
 				});
 				await File.syncDir(join(tablePath, ".tmp"));
-				await File.syncDir(tablePath);
 			}
 		}
 	}
@@ -4716,7 +4715,6 @@ export default class Inibase {
 		tableName: string,
 	): Promise<Map<string, string>> {
 		const tablePath = join(this.databasePath, tableName);
-		const extension = this.getFileExtension(tableName);
 		const snapshot = new Map<string, string>();
 		const directory = await stat(tablePath, { bigint: true });
 		snapshot.set(
@@ -4735,15 +4733,25 @@ export default class Inibase {
 				? "publication-busy"
 				: "publication-clear",
 		);
+		let paginationFile = "";
+		let hasFormat = false;
+		let hasLog = false;
 		for (const fileName of await readdir(tablePath).catch(() => [])) {
-			if (
-				!fileName.endsWith(extension) &&
-				!fileName.endsWith(".pagination") &&
-				fileName !== FORMAT_FILE &&
-				fileName !== UPDATES_LOG_NAME
-			)
-				continue;
-			const filePath = join(tablePath, fileName);
+			if (fileName.endsWith(".pagination")) paginationFile = fileName;
+			else if (fileName === FORMAT_FILE) hasFormat = true;
+			else if (fileName === UPDATES_LOG_NAME) hasLog = true;
+		}
+		// Engine mutations publish by rename within this directory or by
+		// appending to the update log, so the directory identity, the
+		// pagination file, the format marker, and the log tail cover every
+		// file the old per-column snapshot statted.
+		for (const name of [
+			paginationFile,
+			hasFormat ? FORMAT_FILE : "",
+			hasLog ? UPDATES_LOG_NAME : "",
+		]) {
+			if (!name) continue;
+			const filePath = join(tablePath, name);
 			const fileStat = await stat(filePath, { bigint: true }).catch(() => null);
 			if (fileStat)
 				snapshot.set(
@@ -4995,13 +5003,13 @@ export default class Inibase {
 		if (!schema) throw this.createError("NO_SCHEMA", tableName);
 
 		let pagination: [number, number] = [0, 0];
-		for await (const paginationFileName of glob("*.pagination", {
-			cwd: tablePath,
-		}))
+		for (const paginationFileName of await readdir(tablePath).catch(() => [])) {
+			if (!paginationFileName.endsWith(".pagination")) continue;
 			pagination = parse(paginationFileName).name.split("-").map(Number) as [
-				number,
-				number,
+			number,
+			number,
 			];
+		}
 
 		if (!pagination[1]) return null;
 		const readOverlay = this.isLogTable(tableName)
@@ -5037,7 +5045,6 @@ export default class Inibase {
 			}
 
 			let sortArray: [string, boolean][];
-			let awkCommand = "";
 
 			if (Utils.isObject(options.sort) && !Array.isArray(options.sort)) {
 				// {name: "ASC", age: "DESC"}
@@ -5064,6 +5071,7 @@ export default class Inibase {
 					}),
 				);
 
+			let selectedIds: Set<string> | undefined;
 			if (where) {
 				const lineNumbers = await this.get(
 					tableName,
@@ -5080,25 +5088,12 @@ export default class Inibase {
 						{ key: "BLABLA", type: "number" },
 					)) ?? {},
 				).map(Number);
-				awkCommand = `awk '${itemsIDs.map((id) => `$1 == ${id}`).join(" || ")}'`;
+				selectedIds = new Set(itemsIDs.map(String));
 			}
 			// perPage < 0 means "no limit": select every line instead of
 			// generating an empty awk window (with perPage -1 the old code
 			// produced `awk ''`, which prints nothing and the empty stdout
 			// decoded into a single hollow row).
-			else
-				awkCommand =
-					options.perPage < 0
-						? "awk '1'"
-						: `awk '${Array.from(
-								{ length: options.perPage },
-								(_, index) =>
-									((options.page as number) - 1) * (options.perPage as number) +
-									index +
-									1,
-							)
-								.map((lineNumber) => `NR==${lineNumber}`)
-								.join(" || ")}'`;
 
 			const filesPathes = (
 				sortArray.find(([key]) => key === "id")
@@ -5111,21 +5106,8 @@ export default class Inibase {
 				if (!(await File.isExists(path))) return null;
 
 			// Construct the paste command to merge files and filter lines by IDs
-			let pasteCommand = `paste '${filesPathes.join("' '")}'`;
 
 			const _idPrepended = !sortArray.find(([key]) => key === "id");
-			const sortColumns = sortArray
-				.map(([key, ascending], i) => {
-					const field = Utils.getField(key, schema);
-					if (!field) return "";
-					const colIndex = _idPrepended ? i + 2 : i + 1;
-					return `-k${colIndex},${colIndex}${
-						Utils.isFieldType(field, ["id", "number", "date"]) ? "n" : ""
-					}${!ascending ? "r" : ""}`;
-				})
-				.join(" ");
-
-			const sortCommand = `sort -S ${Math.min(1048576, Math.floor(this.resources.limit / 4))} ${sortColumns} -T='${join(tablePath, ".tmp")}'`;
 
 			const sortTemps: string[] = [];
 			let sortLocked = false,
@@ -5150,42 +5132,109 @@ export default class Inibase {
 					(await File.isExists(
 						join(tablePath, ".cache", `${cacheKey}${this.fileExtension}`),
 					));
+				let plain = filesPathes;
 				if (!cachedSort) {
-					const plain: string[] = [];
+					plain = [];
 					for (const path of filesPathes) {
 						const ready = await File.prepareSortColumn(path);
 						plain.push(ready);
 						if (ready !== path) sortTemps.push(ready);
 					}
-					pasteCommand = `paste '${plain.join("' '")}'`;
 				}
 				// Combine && Execute the commands synchronously
-				let lines = (
-					await UtilsServer.exec(
-						globalConfig[this.databasePath].tables?.get(tableName)?.config.cache
-							? cachedSort
-								? `${awkCommand} '${join(
-										tablePath,
-										".cache",
-										`${cacheKey}${this.fileExtension}`,
-									)}'`
-								: `${pasteCommand} | ${sortCommand} -o '${join(
-										tablePath,
-										".cache",
-										`${cacheKey}${this.fileExtension}`,
-									)}' && ${awkCommand} '${join(
-										tablePath,
-										".cache",
-										`${cacheKey}${this.fileExtension}`,
-									)}'`
-							: `${pasteCommand} | ${sortCommand} | ${awkCommand}`,
-						{
-							encoding: "utf-8",
-						},
-					)
-				).stdout
-					.trimEnd()
-					.split("\n");
+				let lines: string[] = [];
+				const pageStart =
+					((options.page as number) - 1) * (options.perPage as number);
+				const applySelection = (rows: string[][]): string[][] => {
+					let out = rows;
+					if (where) {
+						if (selectedIds) out = out.filter((f) => selectedIds!.has(f[0]));
+					} else if (options.perPage >= 0)
+						out = out.slice(
+							pageStart,
+							pageStart + (options.perPage as number),
+						);
+					return out;
+				};
+				if (Boolean(cacheKey) && cachedSort) {
+					const cacheFile = join(
+						tablePath,
+						".cache",
+						`${cacheKey}${this.fileExtension}`,
+					);
+					const cached = await readFile(cacheFile, "utf8");
+					const trimmed = cached.endsWith("\n") ? cached.slice(0, -1) : cached;
+					const rows = trimmed
+						? trimmed.split("\n").map((l) => l.split("\t"))
+						: [];
+					lines = applySelection(rows).map((r) => r.join("\t"));
+				} else {
+					const cacheFile = cacheKey
+						? join(tablePath, ".cache", `${cacheKey}${this.fileExtension}`)
+						: "";
+					const needAll = Boolean(cacheKey);
+					const iterators = plain.map((path) =>
+						File.lines(path)[Symbol.asyncIterator](),
+					);
+					const rows: string[][] = [];
+					try {
+						for (;;) {
+							const cells: string[] = [];
+							let done = false;
+							for (const it of iterators) {
+								const n = await it.next();
+								if (n.done) {
+									done = true;
+									break;
+								}
+								cells.push(n.value[1]);
+							}
+							if (done) break;
+							if (!needAll) {
+								if (where) {
+									if (!selectedIds?.has(cells[0])) continue;
+							}
+								}
+							rows.push(cells);
+						}
+					} finally {
+						for (const it of iterators) await it.return?.(undefined);
+					}
+					const keySpec = sortArray.map(([key, ascending], i) => {
+						const field = Utils.getField(key, schema);
+						return {
+							idx: _idPrepended ? i + 1 : i,
+							numeric: field
+								? Utils.isFieldType(field, ["id", "number", "date"])
+								: false,
+							ascending,
+						};
+					});
+					rows.sort((a, b) => {
+						for (const s of keySpec) {
+							const av = a[s.idx] ?? "";
+							const bv = b[s.idx] ?? "";
+							let c = 0;
+							if (s.numeric) {
+								const na = Number(av);
+								const nb = Number(bv);
+								c = (Number.isNaN(na) ? 0 : na) - (Number.isNaN(nb) ? 0 : nb);
+							} else c = av < bv ? -1 : av > bv ? 1 : 0;
+							if (c) return s.ascending ? c : -c;
+						}
+						const ja = a.join("\t");
+						const jb = b.join("\t");
+						return ja < jb ? -1 : ja > jb ? 1 : 0;
+					});
+					if (needAll) {
+						await mkdir(join(tablePath, ".cache"), { recursive: true });
+						await writeFile(
+							cacheFile,
+							rows.map((r) => r.join("\t")).join("\n") + "\n",
+						);
+					}
+					lines = applySelection(rows).map((r) => r.join("\t"));
+				}
 
 				if (where && options.perPage >= 0)
 					lines = lines.slice(
@@ -5316,6 +5365,7 @@ export default class Inibase {
 			(Array.isArray(where) && where.every(Utils.isValidID)) ||
 			Utils.isValidID(where)
 		) {
+			const idSearchStarted = performance.now();
 			let Ids = where as string | number | (string | number)[];
 			if (!Array.isArray(Ids)) Ids = [Ids];
 
@@ -5409,6 +5459,31 @@ export default class Inibase {
 				);
 				if (!options.columns?.length) options.columns = undefined;
 			}
+			let rowCacheKey: string | undefined;
+			let rowToken: string | undefined;
+			if (Ids.length === 1 && !onlyLinesNumbers) {
+				const columnsSig = [...(options.columns ?? [])].sort().join(",");
+				const dirStat = await stat(tablePath, { bigint: true });
+				let logStamp = "none";
+				try {
+					const ls = await stat(join(tablePath, UPDATES_LOG_NAME), { bigint: true });
+					logStamp = `${ls.size}:${ls.mtimeNs}`;
+				} catch {}
+				const fmt = this.isLogTable(tableName)
+					? await this.currentFormat(tableName)
+					: null;
+				rowToken = [
+					pagination.join(":"),
+					`${dirStat.mtimeNs}:${dirStat.ctimeNs}:${dirStat.ino}`,
+					globalConfig[this.databasePath].tables?.get(tableName)?.timestamp ?? "",
+					fmt ? `${fmt.baseGen}:${fmt.tombstones}` : "legacy",
+					logStamp,
+				].join("|");
+				rowCacheKey = `row:${tablePath}:${this.language}:${onlyOne ? 1 : 0}:${columnsSig}:${inspect(Ids)}`;
+				const hit = this.resources.get<{ token: string; row: unknown }>(rowCacheKey);
+				if (hit?.token === rowToken)
+					return structuredClone(hit.row) as typeof RETURN;
+			}
 
 			RETURN = Object.values(
 				(await this.processSchemaData<TData>(
@@ -5421,6 +5496,23 @@ export default class Inibase {
 
 			if (RETURN?.length && !Array.isArray(where))
 				RETURN = (RETURN as (Data & TData)[])[0];
+			if (rowCacheKey && rowToken && RETURN) {
+				try {
+					const bytes = Buffer.byteLength(JSON.stringify(RETURN)) + 512;
+					this.resources.set(
+						rowCacheKey,
+						{ token: rowToken, row: structuredClone(RETURN) },
+						bytes,
+					);
+				} catch {}
+			}
+			observeEqualityScan(
+				this.resources,
+				tablePath,
+				"id",
+				performance.now() - idSearchStarted,
+				() => this.buildAutomaticIndex(tableName, "id"),
+			);
 		} else if (Utils.isObject(where)) {
 			let cachedFilePath = "";
 			// The criteria cache is versioned by the row count only; a put

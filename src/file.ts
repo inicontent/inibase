@@ -23,7 +23,12 @@ import {
 import { pipeline } from "node:stream/promises";
 import { createGunzip, createGzip } from "node:zlib";
 import Inison from "inison";
-import { batchCells, replacementChunks } from "./column-replace.js";
+import {
+	batchCells,
+	removeLineChunks,
+	replaceAllChunks,
+	replacementChunks,
+} from "./column-replace.js";
 import {
 	type ComparisonOperator,
 	type Field,
@@ -1130,17 +1135,24 @@ export const replace = async (
 				await fileTempHandle?.close();
 			}
 		} else {
-			const escapedFilePath = escapeShellPath(filePath);
-			const escapedFileTempPath = escapeShellPath(fileTempPath);
-			const sedCommand = `sed -e s/.*/${replacements}/ -e /^$/s/^/${replacements}/ ${escapedFilePath}`;
-			const command = filePath.endsWith(".gz")
-				? `gunzip -c ${escapedFilePath} | ${sedCommand} | gzip > ${escapedFileTempPath}`
-				: `${sedCommand} > ${escapedFileTempPath}`;
+			let fileHandle = null;
+			let fileTempHandle: FileHandle | null = null;
 			try {
-				await exec(command);
+				fileHandle = await open(filePath, "r");
+				fileTempHandle = await open(fileTempPath, "w");
+				const source = fileHandle.createReadStream();
+				const output = fileTempHandle.createWriteStream();
+				const edit = (input: AsyncIterable<Buffer>) =>
+					replaceAllChunks(input, String(replacements));
+				if (filePath.endsWith(".gz"))
+					await pipeline(source, createGunzip(), edit, createGzip(), output);
+				else await pipeline(source, edit, output);
 				return [fileTempPath, filePath];
 			} catch (error) {
 				return failWrite(fileTempPath, error);
+			} finally {
+				await fileHandle?.close();
+				await fileTempHandle?.close();
 			}
 		}
 	} else if (isReplacementsObject) {
@@ -1223,7 +1235,11 @@ export const append = async (
 				bytes: Number(info.size),
 				stamp: `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}`,
 			};
-			await copyFile(filePath, fileTempPath);
+			try {
+				await copyFile(filePath, fileTempPath, fsConstants.COPYFILE_FICLONE);
+			} catch {
+				await copyFile(filePath, fileTempPath);
+			}
 			if (!filePath.endsWith(".gz")) {
 				await appendFile(
 					fileTempPath,
@@ -1356,18 +1372,26 @@ export const remove = async (
 	if (linesToDelete.some(Number.isNaN)) throw new Error("UNVALID_LINE_NUMBERS");
 
 	const fileTempPath = tempPathFor(filePath);
+	const deleteSet = new Set(linesToDelete);
+	let fileHandle = null;
+	let fileTempHandle: FileHandle | null = null;
 	try {
-		const escapedFilePath = escapeShellPath(filePath);
-		const escapedFileTempPath = escapeShellPath(fileTempPath);
-
-		const command = filePath.endsWith(".gz")
-			? `gunzip -c ${escapedFilePath} | sed '${_groupIntoRanges(linesToDelete, "d")}' | gzip > ${escapedFileTempPath}`
-			: `sed '${_groupIntoRanges(linesToDelete, "d")}' ${escapedFilePath} > ${escapedFileTempPath}`;
-		await exec(command);
+		fileHandle = await open(filePath, "r");
+		fileTempHandle = await open(fileTempPath, "w");
+		const source = fileHandle.createReadStream();
+		const output = fileTempHandle.createWriteStream();
+		const edit = (input: AsyncIterable<Buffer>) =>
+			removeLineChunks(input, deleteSet);
+		if (filePath.endsWith(".gz"))
+			await pipeline(source, createGunzip(), edit, createGzip(), output);
+		else await pipeline(source, edit, output);
 
 		return [fileTempPath, filePath];
 	} catch (error) {
 		return failWrite(fileTempPath, error);
+	} finally {
+		await fileHandle?.close();
+		await fileTempHandle?.close();
 	}
 };
 
@@ -1399,8 +1423,6 @@ const looksNumeric = (value: string | number | boolean | null): boolean =>
 	typeof value === "number" ||
 	(typeof value === "string" && value !== "" && isNumber(value));
 
-const shellQuote = (str: unknown): string =>
-	`'${String(str).replace(/'/g, `'\\''`)}'`;
 
 /**
  * Computes the exact on-disk byte strings a native `grep -x -F` must match for a
@@ -1511,9 +1533,9 @@ function buildEqualsPatterns(
 }
 
 /**
- * Native whole-line equality search (`grep -a -n -x -F`). Returns the same tuple
- * shape as `search`, or null when the fast path could not be used/verified safely
- * (in which case the caller should fall back to the JS readline scan).
+ * In-process whole-line equality search (streaming exact match). Returns the
+ * same tuple shape as `search`, or null when the fast path could not be
+ * used/verified safely (in which case the caller falls back to the JS scan).
  */
 async function searchEqualsNative(
 	filePath: string,
@@ -1556,45 +1578,21 @@ async function searchEqualsNative(
 		}
 	}
 
-	const source = filePath.endsWith(".gz")
-		? `gunzip -c ${escapeShellPath(filePath)}`
-		: `cat ${escapeShellPath(filePath)}`;
-
-	// Column files whose lines start with "[" or "{" are array/object-encoded
-	// (decode() eagerly unstringifies them), so a native whole-line grep could
-	// silently miss matches that live inside those containers. Detect such lines
-	// up front; when any are present, fall back to the JS reader.
-	let probe = "";
-	try {
-		({ stdout: probe } = await exec(
-			`LC_ALL=C ${source} | LC_ALL=C grep -a -m 1 -E '^[[{]'`,
-			{ maxBuffer: 1024 * 1024 * 4 },
-		));
-	} catch (err: any) {
-		if (Number(err?.code) !== 1) return null; // probe failure -> readline fallback
-	}
-	if (probe) return null;
-
-	const command = `LC_ALL=C ${source} | LC_ALL=C grep -a -n -x -F ${patterns
-		.map((pattern) => `-e ${shellQuote(pattern)}`)
-		.join(" ")}`;
-
-	let stdout: string;
-	try {
-		({ stdout } = await exec(command, { maxBuffer: 1024 * 1024 * 256 }));
-	} catch (err: any) {
-		if (Number(err?.code) === 1) return [null, 0, null]; // grep: no matches
-		return null; // native failure -> readline fallback
-	}
-
-	const rawLines = stdout ? stdout.trimEnd().split("\n") : [];
+	// Stream the column in-process (gunzip when needed) collecting exact
+	// whole-line matches. Column files whose lines start with "[" or "{" are
+	// array/object-encoded (decode() eagerly unstringifies them), so a
+	// whole-line match could silently miss matches inside those containers;
+	// any such line aborts to the JS readline fallback, as the former grep
+	// probe did.
+	const patternSet = new Set(patterns);
 	let matched: [number, string][] = [];
-	for (const line of rawLines) {
-		const colonIndex = line.indexOf(":");
-		if (colonIndex === -1) continue;
-		const lineNumber = Number(line.slice(0, colonIndex));
-		if (!Number.isInteger(lineNumber) || lineNumber < 1) continue;
-		matched.push([lineNumber, line.slice(colonIndex + 1)]);
+	try {
+		for await (const [lineNumber, raw] of lines(filePath)) {
+			if (raw.startsWith("[") || raw.startsWith("{")) return null;
+			if (patternSet.has(raw)) matched.push([lineNumber, raw]);
+		}
+	} catch {
+		return null; // stream failure -> readline fallback
 	}
 
 	if (searchIn?.size)
