@@ -12,10 +12,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # No registry-url: setup-node would inject NODE_AUTH_TOKEN, and npm
+      # then tries (invalid) token auth instead of the OIDC exchange that
+      # trusted publishing requires (registry PUT fails with E404).
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          registry-url: https://registry.npmjs.org
       - uses: pnpm/action-setup@v4
         with:
           version: 10
@@ -32,4 +34,6 @@ jobs:
       # only: this creates a staged release that a maintainer then
       # approves (npmjs.com UI or `npm stage approve`) to go live.
       - name: Publish to npm (staged)
-        run: npm publish --provenance --access public --staged
+        run: |
+          npm --version
+          npm publish --provenance --access public --staged
