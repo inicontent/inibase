@@ -28,5 +28,8 @@ jobs:
       - name: Seed test environment
         run: >-
           printf 'INIBASE_SECRET=%064d\n' 0 > .env
-      - name: Publish to npm
-        run: npm publish --provenance --access public
+      # The trusted publisher for this package is granted stage-publish
+      # only: this creates a staged release that a maintainer then
+      # approves (npmjs.com UI or `npm stage approve`) to go live.
+      - name: Publish to npm (staged)
+        run: npm publish --provenance --access public --staged
