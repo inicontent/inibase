@@ -23,5 +23,10 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Build
         run: npx tsc
+      # The prepublish test gate instantiates Inibase, which requires
+      # INIBASE_SECRET via .env (gitignored, so absent in a fresh checkout).
+      - name: Seed test environment
+        run: >-
+          printf 'INIBASE_SECRET=%064d\n' 0 > .env
       - name: Publish to npm
         run: npm publish --provenance --access public
