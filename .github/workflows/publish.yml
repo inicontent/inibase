@@ -22,9 +22,10 @@ jobs:
         with:
           version: 10
       # Trusted-publishing OIDC exchange requires npm >= 11.5.1; Node 22
-      # bundles npm 10, which attempts plain token auth and fails.
+      # bundles npm 10, which attempts plain token auth and fails. Pin
+      # npm 11: npm 12 dropped `npm publish --staged` / stage publish.
       - name: Upgrade npm
-        run: npm install -g npm@latest
+        run: npm install -g npm@11
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
       - name: Build
@@ -40,4 +41,4 @@ jobs:
       - name: Publish to npm (staged)
         run: |
           npm --version
-          npm publish --provenance --access public --staged
+          npm stage publish . --provenance --access public
