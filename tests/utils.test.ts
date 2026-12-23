@@ -88,6 +88,32 @@ await test("Utilities: isHTML", async (t) => {
 			isHTML("<b>unclosed"),
 			"Might pass if we only check presence of <tag>",
 		);
+		assert.ok(isHTML('<p class="a">hi</p>'), "Quoted attribute value");
+		assert.ok(
+			isHTML('<a b="x"y">'),
+			"Quoted value may contain quotes and stretch to a later quote",
+		);
+		assert.ok(isHTML("<p class='a'>hi</p>"), "Single-quoted attribute value");
+		assert.ok(isHTML("<p class=a>hi</p>"), "Bare attribute value");
+		assert.equal(
+			isHTML('<A\t-="'),
+			false,
+			"Unterminated quoted value is not a tag",
+		);
+	});
+
+	await t.test("pathological input does not backtrack (ReDoS)", () => {
+		// No ">" follows, so every split of the attributes into quoted
+		// values must be tried: the old regex took ~5s at n=28.
+		const attack = "<A" + '\t-=""'.repeat(28) + "\0";
+		const started = performance.now();
+		assert.equal(isHTML(attack), false, "Attack input is not a tag");
+		assert.ok(
+			performance.now() - started < 1000,
+			"Attack input must be answered promptly",
+		);
+		const control = "<A" + '\t-x""'.repeat(28) + "\0";
+		assert.equal(isHTML(control), false, "Control input is not a tag");
 	});
 });
 

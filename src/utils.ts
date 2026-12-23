@@ -141,8 +141,64 @@ export const isURL = (input: unknown) => {
 	return urlPattern.test(input);
 };
 
-const htmlPattern =
-	/<([A-Za-z][A-Za-z0-9-]*)(\s+[A-Za-z-]+(\s*=\s*(?:".*?"|'.*?'|[^'">\s]+))?)*\s*>/;
+/**
+ * Same answers as
+ * /<([A-Za-z][A-Za-z0-9-]*)(\s+[A-Za-z-]+(\s*=\s*(?:".*?"|'.*?'|[^'">\s]+))?)*\s*>/.test(input),
+ * but the text is read once from left to right: that expression
+ * backtracks in exponential time on inputs without a closing ">".
+ * `state` is the set of places in the expression that the text read
+ * so far can be at.
+ */
+const hasHtmlTag = (input: string): boolean => {
+	const OPEN = 1;
+	const TAG = 2;
+	const SPACE = 4;
+	const NAME = 8;
+	const AFTER = 16;
+	const EQUALS = 32;
+	const DOUBLE = 64;
+	const SINGLE = 128;
+	const BARE = 256;
+	const QUOTED = 512;
+	let state = 0;
+	for (let i = input.indexOf("<"); i >= 0 && i < input.length; i++) {
+		const c = input[i];
+		const space = /\s/.test(c);
+		const letter = /[A-Za-z]/.test(c);
+		const name = letter || c === "-";
+		const bare = !space && c !== '"' && c !== "'" && c !== ">";
+		const lineEnd =
+			c === "\n" || c === "\r" || c === "\u2028" || c === "\u2029";
+		if (c === ">" && state & (TAG | SPACE | NAME | AFTER | BARE | QUOTED))
+			return true;
+		let next = c === "<" ? OPEN : 0;
+		if (state & OPEN && letter) next |= TAG;
+		if (state & TAG) next |= name || /[0-9]/.test(c) ? TAG : space ? SPACE : 0;
+		if (state & SPACE) next |= space ? SPACE : name ? NAME : 0;
+		if (state & NAME)
+			next |= name ? NAME : space ? AFTER : c === "=" ? EQUALS : 0;
+		if (state & AFTER)
+			next |= space ? AFTER : name ? NAME : c === "=" ? EQUALS : 0;
+		if (state & EQUALS)
+			next |= space
+				? EQUALS
+				: c === '"'
+					? DOUBLE
+					: c === "'"
+						? SINGLE
+						: bare
+							? BARE
+							: 0;
+		if (state & DOUBLE && !lineEnd)
+			next |= c === '"' ? DOUBLE | QUOTED : DOUBLE;
+		if (state & SINGLE && !lineEnd)
+			next |= c === "'" ? SINGLE | QUOTED : SINGLE;
+		if (state & BARE) next |= bare ? BARE : space ? SPACE : 0;
+		if (state & QUOTED && space) next |= SPACE;
+		state = next;
+	}
+	return false;
+};
 /**
  * Checks if the input contains HTML tags or entities.
  *
@@ -153,7 +209,7 @@ const htmlPattern =
  *       Recognizes both opening and closing tags, as well as self-closing tags.
  */
 export const isHTML = (input: unknown) =>
-	typeof input === "string" && htmlPattern.test(input);
+	typeof input === "string" && hasHtmlTag(input);
 
 /**
  * Type guard function to check if the input is a string, excluding strings that match specific formats (number, boolean, email, URL, IP).
