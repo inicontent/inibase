@@ -2402,4 +2402,43 @@ await test(
 	},
 );
 
+await test("Linked columns projection returns partial linked objects", async () => {
+	initializeDatabase();
+
+	const products = "linkcol_products";
+	const orders = "linkcol_orders";
+	await inibase.createTable(products, [
+		{ key: "title", type: "string" },
+		{ key: "price", type: "number" },
+		{ key: "sku", type: "string" },
+	]);
+	await inibase.createTable(orders, [
+		{ key: "product", type: "table", table: products },
+		{ key: "quantity", type: "number" },
+	]);
+
+	const widget = (await inibase.post(
+		products,
+		{ title: "Widget", price: 42, sku: "W-1" },
+		undefined,
+		true,
+	)) as Row;
+	await inibase.post(orders, [{ product: widget.id, quantity: 2 }]);
+
+	const projected = (await inibase.get<Row>(orders, undefined, {
+		columns: ["product.title", "product.price"],
+	})) as Row[];
+	assert.equal(projected.length, 1);
+	assert.equal(projected[0].product.title, "Widget");
+	assert.equal(projected[0].product.price, 42);
+	assert.equal(projected[0].product.id, widget.id);
+	assert.equal(projected[0].product.sku, undefined);
+
+	const excluded = (await inibase.get<Row>(orders, undefined, {
+		columns: ["!product.price"],
+	})) as Row[];
+	assert.equal(excluded[0].product.title, "Widget");
+	assert.equal(excluded[0].product.price, undefined);
+});
+
 await test("Cleanup Advanced Database", removeDatabase);
