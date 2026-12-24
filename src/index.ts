@@ -3888,9 +3888,19 @@ export default class Inibase {
 							{
 								...options,
 								perPage: -1,
-								columns: (options?.columns as string[] | undefined)
-									?.filter((column) => column.includes(`${field.key}.`))
-									.map((column) => column.replace(`${field.key}.`, "")),
+								columns: (() => {
+									const mapped = (
+										options?.columns as string[] | undefined
+									)
+										?.filter((column) => column.includes(`${field.key}.`))
+										.map((column) => column.replace(`${field.key}.`, ""));
+									// Linked rows are matched back by id below; a projection
+									// like ["product.title"] must still fetch id or the
+									// match always misses (-> null).
+									if (mapped?.length && !mapped.includes("id"))
+										mapped.push("id");
+									return mapped;
+								})(),
 							},
 						);
 
@@ -4194,6 +4204,19 @@ export default class Inibase {
 					return columns.includes(`!${field.key}`) ? null : field;
 
 				if (columns.includes(field.key) || columns.includes("*")) return field;
+				if (
+					field.type === "table" &&
+					columns.some(
+						(column) =>
+							column.startsWith(`${field.key}.`) ||
+							column.startsWith(`!${field.key}.`),
+					)
+				)
+					return field;
+
+				// Linked (table) fields named only by dotted subcolumns
+				// (product.title) must survive the schema filter too; the
+				// subcolumn narrowing happens in processTableField.
 
 				if (
 					(field.type === "array" || field.type === "object") &&
