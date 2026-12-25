@@ -105,8 +105,13 @@ const urlPattern = new RegExp(
 	"^" +
 		// Optional protocol
 		"(https?:\\/\\/)?" +
-		// domain name (with underscore allowed), localhost, or ipv4
-		"((([a-z\\d_]([a-z\\d_\\-]*[a-z\\d_])*)\\.)+[a-z]{2,}|" +
+		// domain name (with underscore allowed), localhost, or ipv4.
+		// The label is written without a nested quantifier:
+		// [a-z\d_](?:[a-z\d_\-]*[a-z\d_])? rather than
+		// [a-z\d_]([a-z\d_\-]*[a-z\d_])*, which accepts the same
+		// strings but lets a run of characters be split in
+		// exponentially many ways when the domain does not match.
+		"((([a-z\\d_](?:[a-z\\d_\\-]*[a-z\\d_])?)\\.)+[a-z]{2,}|" +
 		"localhost|" +
 		"((\\d{1,3}\\.){3}\\d{1,3}))" +
 		// optional port

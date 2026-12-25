@@ -291,6 +291,32 @@ await test("Utilities: isURL", async (t) => {
 		assert.equal(isURL(""), false, "Empty string");
 		assert.equal(isURL(null), false, "null is not a string");
 	});
+
+	await t.test("domain label edge cases", () => {
+		assert.ok(isURL("a.co"), "Single-character label");
+		assert.ok(isURL("a-b.example.com"), "Hyphen inside a label");
+		assert.ok(isURL("a_b.example.com"), "Underscore inside a label");
+		assert.ok(isURL("1.example.com"), "Digit in a label");
+		assert.ok(isURL("_a.example.com"), "Leading underscore");
+		assert.equal(isURL("a-.example.com"), false, "Label ending with hyphen");
+		assert.equal(isURL("-a.example.com"), false, "Label starting with hyphen");
+		assert.equal(isURL("a..com"), false, "Empty label");
+	});
+
+	await t.test("pathological input does not backtrack (ReDoS)", () => {
+		// No dot and a final "!": not a URL, and the old nested-quantifier
+		// label made every split of the run of "a" be tried, taking ~1.4s
+		// at n=30 and doubling with each extra character.
+		const attack = "a".repeat(32) + "!";
+		const started = performance.now();
+		assert.equal(isURL(attack), false, "Attack input is not a URL");
+		assert.ok(
+			performance.now() - started < 1000,
+			"Attack input must be answered promptly",
+		);
+		const control = "!" + "a".repeat(32);
+		assert.equal(isURL(control), false, "Control input is not a URL");
+	});
 });
 
 await test("Utilities: createError", async (t) => {
